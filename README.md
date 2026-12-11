@@ -1,72 +1,92 @@
-# Pet API
+# Pet Registry API
 
-API simples de cadastro de pets e donos, construída com FastAPI, PostgreSQL e arquitetura hexagonal. O projeto usa `uv` para gerenciar dependências e Alembic para migrations.
+API REST para cadastrar pets e seus donos, com autenticação JWT. O projeto usa FastAPI para expor os endpoints, PostgreSQL para persistir os dados, SQLAlchemy para acessar o banco e Alembic para versionar o esquema.
 
-## Requisitos
+## Contextos de negócio
 
-- Docker e Docker Compose
-- `uv` (opcional para desenvolvimento local)
+O projeto é um **monólito modular**. Uma única aplicação FastAPI reúne dois contextos com responsabilidades distintas.
 
-## Executar com Docker
+| Contexto | Responsabilidade |
+| --- | --- |
+| [`pets_and_owners`](src/app/contexts/pets_and_owners) | Gerencia o cadastro de pets e donos. Para criar ou atualizar um pet, o dono informado precisa existir. |
+| [`identity`](src/app/contexts/identity) | Gerencia contas, verifica senhas e emite e valida tokens de acesso. As rotas protegidas usam a dependência `get_current_user` desse contexto. |
+
+`Owner` representa o dono cadastrado de um animal. `User` representa a conta que acessa a API. Por exemplo, um usuário autenticado pode cadastrar um pet para um dono já registrado. O modelo atual mantém esses cadastros independentes.
+
+## Arquitetura hexagonal
+
+Cada contexto organiza o código em quatro camadas. As **portas** são contratos Python que descrevem o que o caso de uso precisa. Os **adaptadores** ligam esses contratos ao banco, às bibliotecas de autenticação e à interface HTTP.
+
+| Camada | O que contém | Exemplo |
+| --- | --- | --- |
+| `domain` | Entidades, exceções e contratos de repositório. | [`Pet`](src/app/contexts/pets_and_owners/domain/entities/pet.py) e [`OwnerRepository`](src/app/contexts/pets_and_owners/domain/repositories/owner.py) |
+| `application` | Casos de uso e contratos para serviços externos usados por eles. | [`PetUseCases`](src/app/contexts/pets_and_owners/application/use_cases/pets.py) e [`PasswordHasher`](src/app/contexts/identity/application/ports.py) |
+| `infrastructure` | Modelos SQLAlchemy e implementações concretas das portas. | [`SqlPetRepository`](src/app/contexts/pets_and_owners/infrastructure/repositories/pet.py) |
+| `presentation` | Rotas FastAPI, schemas Pydantic e montagem das dependências. | [Router de pets](src/app/contexts/pets_and_owners/presentation/routers/pets.py) e [dependências](src/app/contexts/pets_and_owners/presentation/dependencies.py) |
+
+O pacote [`shared`](src/app/shared) reúne a configuração e a conexão com o banco. O [`main.py`](src/app/main.py) registra os routers, e a pasta [`migrations`](migrations) guarda o histórico do esquema do PostgreSQL.
+
+### Do POST /pets ao banco
+
+1. O FastAPI autentica a requisição com a dependência de `identity`. O schema `PetCreate` valida o JSON recebido.
+2. O router monta um `Pet` e chama `PetUseCases.create`.
+3. O caso de uso consulta `OwnerRepository`. Se o dono não existir, o router converte a exceção `OwnerNotFound` em HTTP `404`.
+4. Quando o dono existe, o caso de uso salva o pet pela porta `PetRepository`. O adaptador SQLAlchemy grava na tabela `pets`, e a API devolve `201 Created` com o pet cadastrado.
+
+A regra de verificar o dono pode ser testada chamando o caso de uso com repositórios em memória. O [guia de arquitetura](README_ARQUITETURA.md) explica os critérios usados para organizar os contextos e as camadas.
+
+## Executar o projeto
+
+### Com Docker
+
+Com Docker e Docker Compose instalados, execute:
 
 ```bash
 docker compose up --build
 ```
 
-A API ficará disponível em http://localhost:8000. A documentação Swagger fica em http://localhost:8000/docs e o schema OpenAPI em http://localhost:8000/openapi.json.
+O container da API aplica as migrations ao iniciar. A documentação interativa fica em [Swagger UI](http://localhost:8000/docs), e o contrato está disponível em [OpenAPI](http://localhost:8000/openapi.json).
 
-As migrations são executadas automaticamente quando o container da API inicia.
+### Localmente com uv
 
-## Debug no VS Code
-
-Para debugar localmente:
-
-1. Inicie o PostgreSQL com `docker compose up -d db`.
-2. Copie `.env.example` para `.env` caso ainda não tenha feito isso.
-3. Execute `uv run alembic upgrade head` para aplicar as migrations.
-4. Abra o painel **Run and Debug**, selecione `FastAPI: Debug` e pressione `F5`.
-
-A configuração está em `.vscode/launch.json`, inicia o Uvicorn na porta `8000`, carrega o `.env` e permite colocar breakpoints nos arquivos dentro de `src`.
-
-## Collection do Postman
-
-Importe [postman/Pet-API.postman_collection.json](postman/Pet-API.postman_collection.json) no Postman. A collection já possui a variável `base_url`, autenticação Bearer e scripts para salvar automaticamente o token, o ID do dono e o ID do pet.
-
-Para testar o fluxo completo, execute nesta ordem: `Health check`, `Register user`, `Login`, `Create owner`, `Create pet` e depois os demais endpoints.
-
-## Executar localmente com uv
-
-Suba apenas o PostgreSQL:
+Com Docker Compose e `uv` instalados, inicie o PostgreSQL. Se ainda não houver um `.env` local, crie-o a partir do arquivo de exemplo.
 
 ```bash
 docker compose up -d db
-cp .env.example .env
+cp -n .env.example .env
 uv sync
 uv run alembic upgrade head
 uv run uvicorn app.main:app --reload --app-dir src
 ```
 
-## Autenticação
+Para depurar com o VS Code, inicie o banco e aplique as migrations como acima. No painel **Run and Debug**, selecione **FastAPI: Debug** e pressione **F5**. A [configuração do VS Code](.vscode/launch.json) carrega o `.env` e inicia a API na porta 8000.
 
-Crie um usuário em `POST /auth/register` e faça login em `POST /auth/login` usando formulário OAuth2 (`username` e `password`). O token JWT retornado contém somente o ID numérico do usuário no claim `sub`, além da expiração padrão.
+## Usar a API
 
-As rotas de donos e pets exigem `Authorization: Bearer <token>`. No Swagger, clique em **Authorize** para informar o token.
+1. Crie uma conta em `POST /auth/register` enviando `username` e `password` em JSON.
+2. Envie as mesmas credenciais em `POST /auth/login` como formulário para receber o `access_token`.
+3. Use o cabeçalho `Authorization: Bearer <access_token>` nas rotas protegidas. No Swagger, clique em **Authorize** e informe as credenciais.
+4. Cadastre um dono em `POST /owners` e use o ID recebido no campo `owner_id` de `POST /pets`.
 
-## Endpoints principais
+| Método | Endpoint | Operação |
+| --- | --- | --- |
+| GET | `/health` | Verificar se a API está respondendo |
+| POST | `/auth/register` | Criar conta |
+| POST | `/auth/login` | Obter token |
+| POST, GET | `/owners` | Cadastrar ou listar donos |
+| GET, PUT, DELETE | `/owners/{owner_id}` | Consultar, atualizar ou remover um dono |
+| POST, GET | `/pets` | Cadastrar ou listar pets |
+| GET, PUT, DELETE | `/pets/{pet_id}` | Consultar, atualizar ou remover um pet |
 
-- `POST /auth/register` e `POST /auth/login`
-- `POST|GET /owners`, `GET|PUT|DELETE /owners/{owner_id}`
-- `POST|GET /pets`, `GET|PUT|DELETE /pets/{pet_id}`
-- `GET /health`
+A [collection do Postman](postman/Pet-API.postman_collection.json) já salva o token e os IDs retornados. Para testar o fluxo, execute **Health check → Register user → Login → Create owner → Create pet**.
 
-## Estrutura por contextos
+## Alterar o esquema do banco
 
-- `contexts/pets_and_owners` gerencia donos e pets. O cadastro e a atualização de um pet consultam o dono pela porta `OwnerRepository`.
-- `contexts/identity` gerencia contas, senhas e tokens. As rotas protegidas de `pets_and_owners` usam a dependência FastAPI `get_current_user` exposta pela apresentação de `identity`.
-- `shared` reúne configuração e conexão com o banco. `main.py` registra os routers e `migrations` mantém o histórico do Alembic.
+Ao alterar um modelo SQLAlchemy, gere a migration com o banco local atualizado. Revise o `upgrade()` e o `downgrade()` gerados antes de aplicar a mudança.
 
-Dentro de cada contexto, `domain` define entidades e contratos de repositório, `application` implementa os casos de uso, `infrastructure` contém os adaptadores e `presentation` expõe os endpoints. A apresentação conecta os casos de uso aos adaptadores concretos.
+```bash
+uv run alembic revision --autogenerate -m "descreve a mudança"
+uv run alembic upgrade head
+```
 
-No `POST /pets`, o router valida a requisição e monta um `Pet`. O caso de uso verifica se o dono existe pela porta `OwnerRepository` e salva o pet pela porta `PetRepository`. O adaptador SQLAlchemy grava na tabela `pets`, e a apresentação converte o resultado em `PetResponse`.
-
-Veja o [guia de arquitetura](README_ARQUITETURA.md) para os critérios de organização.
+Versione o arquivo gerado em `migrations/versions/` junto com a alteração do modelo.
